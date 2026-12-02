@@ -7,10 +7,12 @@
 실행:
   python minimemo_mcp.py [--data-dir DIR]
 
-도구 (전부 notes_ 접두사):
-  읽기  notes_list / notes_search / notes_get
+도구 (전부 notes_ / checklist_ 접두사):
+  읽기  notes_list / notes_search / notes_get / checklist_get
   쓰기  notes_add / notes_archive / notes_activate
-  수정·삭제 도구는 없다. AI는 기존 메모의 내용을 고치거나 지울 수 없다.
+        / checklist_add / checklist_set_state
+  수정·삭제 도구는 없다. AI는 기존 메모의 내용을 고치거나 지울 수 없다
+  (체크리스트 항목 추가·상태 변경만 예외).
 
 규칙:
 - 모든 조회는 코어의 public_view를 거치므로 비밀번호 잠금 메모는
@@ -38,12 +40,16 @@ from mcp.server.fastmcp import FastMCP
 
 import minimemo_license
 from minimemo_core import (
+    CHECK_STATE_CANONICAL,
+    checklist_body_hash,
+    checklist_progress,
     is_locked,
     load_payload,
     local_settings,
     mutate,
     new_ai_note,
     now_str,
+    parse_checklist,
     public_view,
     resolve_data_file,
 )
@@ -79,15 +85,43 @@ def _gate(write):
         raise ValueError(acc["message"])
 
 
-def _audit(tool, note_id):
+def _audit(tool, note_id, **extra):
     entry = {
         "at": datetime.now().isoformat(timespec="seconds"),
         "tool": tool,
         "note_id": note_id,
         "ai_name": AI_NAME,
     }
+    entry.update(extra)
     with open(AUDIT_FILE, "a", encoding="utf-8") as fh:
         fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+def _checklist_summary(note):
+    """잠기지 않았고 체크 항목이 있으면 진행 dict, 아니면 None."""
+    if is_locked(note):
+        return None
+    prog = checklist_progress(note.get("text") or "")
+    if prog["total"] <= 0:
+        return None
+    return {k: prog[k] for k in ("total", "todo", "doing", "done")}
+
+
+def _enrich_view(view, note):
+    """public_view 결과에 checklist 진행을 붙인다 (잠긴 메모 제외)."""
+    summary = _checklist_summary(note)
+    if summary is None:
+        return view
+    out = dict(view)
+    out["checklist"] = summary
+    return out
+
+
+def _find_note(payload, note_id):
+    for n in payload.get("notes", []):
+        if n.get("id") == note_id:
+            return n
+    return None
 
 
 # ---------- 읽기 도구 ----------
@@ -98,6 +132,7 @@ def notes_list(include_archived: bool = True, folder: str = "") -> dict:
 
     include_archived=False면 보관함 메모를 빼고, folder를 주면
     그 폴더의 메모만 돌려준다. 잠긴 메모는 제목이 가려진 채로 나온다.
+    체크 항목이 있는 메모에는 checklist 진행 요약이 붙는다.
     """
     _require_data_file()
     _gate(write=False)
@@ -109,7 +144,8 @@ def notes_list(include_archived: bool = True, folder: str = "") -> dict:
         notes = [n for n in notes if (n.get("folder") or "") == folder]
     notes = sorted(notes, key=lambda n: n.get("updated_at") or "", reverse=True)
     return {"count": len(notes),
-            "notes": [public_view(n, with_body=False) for n in notes]}
+            "notes": [_enrich_view(public_view(n, with_body=False), n)
+                      for n in notes]}
 
 
 @server.tool()
@@ -118,6 +154,7 @@ def notes_search(query: str) -> dict:
 
     잠긴 메모는 본문이 검색 대상에서 제외되며(폴더명만 매칭),
     결과에서도 본문이 나가지 않는다.
+    체크 항목이 있는 메모에는 checklist 진행 요약이 붙는다.
     """
     _require_data_file()
     _gate(write=False)
@@ -130,21 +167,56 @@ def notes_search(query: str) -> dict:
         else:
             hay = ((n.get("text") or "") + " " + (n.get("folder") or "")).lower()
         if q in hay:
-            out.append(public_view(n))
+            out.append(_enrich_view(public_view(n), n))
     out.sort(key=lambda v: v["updated_at"], reverse=True)
     return {"count": len(out), "notes": out}
 
 
 @server.tool()
 def notes_get(note_id: str) -> dict:
-    """id로 메모 1건을 돌려준다. 잠긴 메모는 본문 없이 메타만 나간다."""
+    """id로 메모 1건을 돌려준다. 잠긴 메모는 본문 없이 메타만 나간다.
+
+    체크 항목이 있으면 checklist 진행 요약이 붙는다 (잠긴 메모 제외).
+    """
     _require_data_file()
     _gate(write=False)
     payload = load_payload(DATA_FILE)
     for n in payload.get("notes", []):
         if n.get("id") == note_id:
-            return public_view(n)
+            return _enrich_view(public_view(n), n)
     raise ValueError("해당 id의 메모가 없습니다: " + note_id)
+
+
+@server.tool()
+def checklist_get(note_id: str) -> dict:
+    """메모의 체크리스트 항목을 돌려준다.
+
+    반환: note_id, body_hash, items[{index, line, state, text}].
+    index는 체크 항목만의 1부터 순번, line은 본문 줄 번호.
+    잠긴 메모면 오류를 돌려준다.
+    """
+    _require_data_file()
+    _gate(write=False)
+    payload = load_payload(DATA_FILE)
+    note = _find_note(payload, note_id)
+    if note is None:
+        raise ValueError("해당 id의 메모가 없습니다: " + note_id)
+    if is_locked(note):
+        raise ValueError("잠긴 메모의 체크리스트는 읽을 수 없습니다.")
+    body = note.get("text") or ""
+    items = []
+    for i, it in enumerate(parse_checklist(body), start=1):
+        items.append({
+            "index": i,
+            "line": it["line_no"],
+            "state": it["state"],
+            "text": it["text"],
+        })
+    return {
+        "note_id": note_id,
+        "body_hash": checklist_body_hash(body),
+        "items": items,
+    }
 
 
 # ---------- 쓰기 도구 (READONLY면 등록 자체를 하지 않는다) ----------
@@ -204,10 +276,118 @@ def notes_activate(note_id: str) -> dict:
     return result
 
 
+def checklist_add(note_id: str, text: str, state: str = "todo",
+                  body_hash: str = None) -> dict:
+    """메모 본문 끝에 체크 항목을 추가한다. 형식: "- [ ] text" (상태에 맞는 표식).
+
+    body_hash가 주어졌는데 현재 본문과 다르면 충돌 오류를 돌려주고 쓰지 않는다.
+    잠긴 메모는 거부한다.
+    """
+    _require_data_file()
+    _gate(write=True)
+    if state not in CHECK_STATE_CANONICAL:
+        raise ValueError("state는 todo/doing/done 중 하나여야 합니다.")
+
+    def do(payload):
+        note = _find_note(payload, note_id)
+        if note is None:
+            raise ValueError("해당 id의 메모가 없습니다: " + note_id)
+        if is_locked(note):
+            raise ValueError("잠긴 메모의 체크리스트는 수정할 수 없습니다.")
+        body = note.get("text") or ""
+        if body_hash is not None and checklist_body_hash(body) != body_hash:
+            raise ValueError("충돌: 본문이 변경되었습니다.")
+        mark = CHECK_STATE_CANONICAL[state]
+        line = f"- {mark}{text}"
+        if body and not body.endswith("\n"):
+            new_body = body + "\n" + line
+        elif body:
+            new_body = body + line
+        else:
+            new_body = line
+        note["text"] = new_body
+        note["updated_at"] = now_str()
+        items = parse_checklist(new_body)
+        added = items[-1]
+        return {
+            "note_id": note_id,
+            "item": {
+                "index": len(items),
+                "line": added["line_no"],
+                "state": added["state"],
+                "text": added["text"],
+            },
+            "body_hash": checklist_body_hash(new_body),
+        }
+
+    result = mutate(DATA_FILE, do)
+    _audit("checklist_add", note_id, text=text, state=state,
+           index=result["item"]["index"])
+    return result
+
+
+def checklist_set_state(note_id: str, index: int, expected_text: str,
+                        expected_state: str, new_state: str,
+                        body_hash: str) -> dict:
+    """체크 항목의 표식만 바꾼다.
+
+    사전조건(해시, 항목 순번의 현재 text와 state)이 하나라도 다르면
+    충돌 오류를 돌려주고 쓰지 않는다. 잠긴 메모는 거부한다.
+    """
+    _require_data_file()
+    _gate(write=True)
+    if new_state not in CHECK_STATE_CANONICAL:
+        raise ValueError("new_state는 todo/doing/done 중 하나여야 합니다.")
+    if expected_state not in CHECK_STATE_CANONICAL:
+        raise ValueError("expected_state는 todo/doing/done 중 하나여야 합니다.")
+
+    def do(payload):
+        note = _find_note(payload, note_id)
+        if note is None:
+            raise ValueError("해당 id의 메모가 없습니다: " + note_id)
+        if is_locked(note):
+            raise ValueError("잠긴 메모의 체크리스트는 수정할 수 없습니다.")
+        body = note.get("text") or ""
+        if checklist_body_hash(body) != body_hash:
+            raise ValueError("충돌: 본문이 변경되었습니다.")
+        items = parse_checklist(body)
+        if index < 1 or index > len(items):
+            raise ValueError(f"충돌: 항목 순번이 없습니다 ({index}).")
+        item = items[index - 1]
+        if item["text"] != expected_text or item["state"] != expected_state:
+            raise ValueError("충돌: 항목의 text/state가 일치하지 않습니다.")
+        lines = body.splitlines()
+        line_idx = item["line_no"] - 1
+        old_line = lines[line_idx]
+        new_mark = CHECK_STATE_CANONICAL[new_state]
+        new_line = item["indent"] + item["dash"] + new_mark + item["text"]
+        lines[line_idx] = new_line
+        new_body = "\n".join(lines)
+        if body.endswith("\n"):
+            new_body += "\n"
+        note["text"] = new_body
+        note["updated_at"] = now_str()
+        return {
+            "note_id": note_id,
+            "index": index,
+            "before": old_line,
+            "after": new_line,
+            "body_hash": checklist_body_hash(new_body),
+        }
+
+    result = mutate(DATA_FILE, do)
+    _audit("checklist_set_state", note_id, index=index,
+           expected_text=expected_text, expected_state=expected_state,
+           new_state=new_state, before=result["before"], after=result["after"])
+    return result
+
+
 if not READONLY:
     server.tool()(notes_add)
     server.tool()(notes_archive)
     server.tool()(notes_activate)
+    server.tool()(checklist_add)
+    server.tool()(checklist_set_state)
 
 
 def main():

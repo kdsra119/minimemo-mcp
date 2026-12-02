@@ -11,6 +11,7 @@ AI 연동 CLI(minimemo_ai.py)와 MCP 서버가 이 코어를 공유하고,
 - 비밀번호 잠금 메모는 본문과 실제 제목을 외부에 돌려주지 않는다.
 - AI가 만든 메모는 origin/ai_name/ai_at으로 출처를 남긴다.
 """
+import hashlib
 import json
 import os
 import random
@@ -19,6 +20,76 @@ import uuid
 from datetime import datetime
 
 APP_NAME = "MiniMemo"
+
+# 체크리스트 표식 집합 (단일 정의). 표식 뒤에는 공백이 하나 있다.
+CHECK_TODO_MARKS = ("[ ] ", "[] ", "□ ")
+CHECK_DOING_MARKS = ("[/] ",)
+CHECK_DONE_MARKS = ("[x] ", "[X] ", "■ ")
+CHECK_STATE_CANONICAL = {
+    "todo": "[ ] ",
+    "doing": "[/] ",
+    "done": "[x] ",
+}
+
+
+def parse_checklist(body):
+    """본문에서 체크 항목을 파싱한다.
+
+    각 항목: line_no(1부터), indent, dash("- " 또는 ""), mark(원문 표식),
+    state("todo"/"doing"/"done"), text(표식 뒤 본문).
+    """
+    items = []
+    for line_no, line in enumerate((body or "").splitlines(), start=1):
+        indent_len = len(line) - len(line.lstrip())
+        indent = line[:indent_len]
+        rest = line[indent_len:]
+        dash = ""
+        if rest.startswith("- "):
+            dash = "- "
+            rest = rest[2:]
+        state = mark = None
+        for st, marks in (("todo", CHECK_TODO_MARKS),
+                          ("doing", CHECK_DOING_MARKS),
+                          ("done", CHECK_DONE_MARKS)):
+            for m in marks:
+                if rest.startswith(m):
+                    state, mark = st, m
+                    text = rest[len(m):]
+                    break
+            if state is not None:
+                break
+        if state is None:
+            continue
+        items.append({
+            "line_no": line_no,
+            "indent": indent,
+            "dash": dash,
+            "mark": mark,
+            "state": state,
+            "text": text,
+        })
+    return items
+
+
+def checklist_progress(body):
+    """체크리스트 진행 요약.
+
+    rate는 doing을 셈에서 빼고 done/(todo+done). 분모가 0이면 None.
+    """
+    items = parse_checklist(body)
+    todo = sum(1 for i in items if i["state"] == "todo")
+    doing = sum(1 for i in items if i["state"] == "doing")
+    done = sum(1 for i in items if i["state"] == "done")
+    total = len(items)
+    denom = todo + done
+    rate = None if denom == 0 else done / denom
+    return {"total": total, "todo": todo, "doing": doing,
+            "done": done, "rate": rate}
+
+
+def checklist_body_hash(body):
+    """본문 sha256의 앞 16자."""
+    return hashlib.sha256((body or "").encode("utf-8")).hexdigest()[:16]
 
 
 def local_settings():

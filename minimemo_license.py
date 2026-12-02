@@ -8,9 +8,10 @@ MCP 서버(minimemo_mcp.py)·CLI(minimemo_ai.py)의 게이트가 전부
 확정 모델 (2026-11-04 상품화 결론, 2026-11-06 게이트 범위 확정):
 - 메모 앱 본체 기능은 버전에 관계없이 전부 무료다. 이 모듈은 앱 본체에
   어떤 제한도 걸지 않고, AI 연동(MCP·CLI)의 범위만 판정한다.
-- MCP·CLI 읽기: 무료. 단, 복수 연결 게이트는 읽기에도 적용된다.
+- MCP 읽기: 무료. 단, 복수 연결 게이트는 읽기에도 적용된다.
+- CLI 읽기: 무료이며 probe로 취급해 연결 순위를 점유하지 않는다.
 - MCP·CLI 쓰기와 복수 AI 연결: Pro (Microsoft 스토어 애드온, 일회성).
-- Pro 14일 전체 체험: 첫 라이선스 확인 시점부터 14일간 Pro와 동일하다.
+- Pro 14일 전체 체험: 첫 실제 AI 연결 시점부터 14일간 Pro와 동일하다.
 
 상태 3종: pro / trial(체험 중, 잔여일 포함) / free(체험 종료).
 
@@ -22,8 +23,8 @@ MCP 서버(minimemo_mcp.py)·CLI(minimemo_ai.py)의 게이트가 전부
   3. Windows 스토어 라이선스: STORE_ADDON_ID가 설정된 패키지 환경에서만
      동작한다. 애드온 상품이 아직 생성되지 않아 현재는 항상 "없음"으로
      안전하게 떨어진다.
-  4. 체험 기록 trial.json: 없으면 만들고(첫 실행으로 간주), 있으면
-     경과 일수로 판정한다.
+   4. 체험 기록 trial.json: 없으면 만들지 않고, 첫 실제 AI 연결
+      (probe=False 게이트)에서 만든다. 있으면 경과 일수로 판정한다.
 
 신뢰 기반 게이트다 (DRM이 아니다): 기록 파일(license.json·trial.json·
 connections.json)은 전부 데이터 폴더의 평문 JSON이라, 사용자가 파일을
@@ -47,6 +48,12 @@ MULTI_WINDOW_DAYS = 7
 # Partner Center에서 Pro 애드온 상품을 만들면 그 상품의 스토어 ID를
 # 여기에 넣는다. 비어 있는 동안 스토어 소스는 "없음"으로 떨어진다.
 STORE_ADDON_ID = "9P3J9LW5S008"
+STORE_URL = "https://apps.microsoft.com/detail/9P3J9LW5S008"
+PRO_PRICE = "일회성 ₩11,000 / $9.99"
+PRO_PURCHASE_GUIDE = (
+    f"미니메모 Pro는 {PRO_PRICE}이며, Microsoft Store 애드온 페이지"
+    f"({STORE_URL})에서 구매할 수 있습니다."
+)
 
 LICENSE_FILE = "license.json"
 TRIAL_FILE = "trial.json"
@@ -56,13 +63,14 @@ LOG_FILE = "license.log"
 MSG_WRITE_BLOCKED = (
     "이 작업은 미니메모 Pro 기능입니다. 14일 무료 체험이 종료되어 "
     "AI 쓰기(메모 추가·보관·활성화)가 잠겼습니다. 메모 읽기와 검색은 "
-    "계속 무료입니다. 사용자에게 미니메모 Pro(일회성 구매)를 안내해 주세요."
+    "계속 무료입니다. " + PRO_PURCHASE_GUIDE
+    + " 사용자에게 미니메모 Pro 구매를 안내해 주세요."
 )
 MSG_MULTI_BLOCKED = (
     "무료 버전에서는 AI를 1개만 연결할 수 있습니다. 이미 다른 AI가 먼저 "
     "연결되어 있어 이 AI의 접근(읽기 포함)이 차단됐습니다. 여러 AI를 함께 "
-    "쓰려면 미니메모 Pro(일회성 구매)가 필요합니다. 사용자에게 이 사실을 "
-    "알려 주세요."
+    "쓰려면 미니메모 Pro가 필요합니다. " + PRO_PURCHASE_GUIDE
+    + " 사용자에게 이 사실과 구매처를 알려 주세요."
 )
 
 
@@ -201,12 +209,12 @@ def _store_has_pro_winrt():
     return bool(addon and addon.is_active)
 
 
-def _trial_state(data_dir, today):
+def _trial_state(data_dir, today, create=True):
     """체험 기록을 읽어 (체험 중인지, 잔여일)을 돌려준다.
 
-    기록이 없으면 오늘을 첫 실행일로 기록한다. 시스템 시계가 과거로
-    가도 체험이 늘어나지 않게, 판정 기준일은 max(오늘, 마지막 확인일)로
-    단조롭게 잡고 last_seen은 뒤로 되돌리지 않는다.
+    create=True일 때만 기록이 없으면 오늘을 첫 연결일로 기록한다.
+    시스템 시계가 과거로 가도 체험이 늘어나지 않게, 판정 기준일은
+    max(오늘, 마지막 확인일)로 단조롭게 잡고 last_seen은 뒤로 되돌리지 않는다.
     """
     path = os.path.join(data_dir, TRIAL_FILE)
     rec = _read_json(path)
@@ -218,6 +226,8 @@ def _trial_state(data_dir, today):
         except Exception:
             first = last = None
     if first is None:
+        if not create:
+            return False, 0
         rec = {"first_run": today.isoformat(), "last_seen": today.isoformat()}
         _write_json(path, rec)
         return True, TRIAL_DAYS
@@ -232,15 +242,26 @@ def _trial_state(data_dir, today):
     return left > 0, max(0, left)
 
 
+def _has_trial_record(data_dir):
+    """체험 기록이 이미 있는지 본다. 읽기만 하고 파일을 만들지 않는다."""
+    rec = _read_json(os.path.join(data_dir, TRIAL_FILE))
+    try:
+        date.fromisoformat((rec or {}).get("first_run") or "")
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
 # ---------- 상태 판정 (단일 진입점) ----------
 
-def get_status(data_file=None, today=None):
+def get_status(data_file=None, today=None, start_trial=False):
     """현재 라이선스 상태를 돌려준다.
 
     반환 dict: {"state": "pro"|"trial"|"free",
                 "source": "env"|"file"|"store"|"trial"|"none",
                 "trial_days_left": int|None}
-    today는 테스트용 주입 지점이다 (date 객체).
+    today는 테스트용 주입 지점이다 (date 객체). start_trial은 첫 실제 AI
+    연결 게이트에서만 True로 준다 (상태 표시에서는 기록을 만들지 않는다).
     """
     data_dir = _data_dir(data_file)
     ov = _env_override()
@@ -250,7 +271,8 @@ def get_status(data_file=None, today=None):
         return {"state": "pro", "source": "file", "trial_days_left": None}
     if _store_has_pro(data_dir):
         return {"state": "pro", "source": "store", "trial_days_left": None}
-    active, left = _trial_state(data_dir, today or date.today())
+    active, left = _trial_state(data_dir, today or date.today(),
+                                create=start_trial)
     if active:
         return {"state": "trial", "source": "trial",
                 "trial_days_left": left}
@@ -264,14 +286,17 @@ def status_text(data_file=None):
         return "Pro"
     if st["state"] == "trial":
         return f"Pro 체험 중 · {st['trial_days_left']}일 남음"
+    if not _has_trial_record(_data_dir(data_file)):
+        return "무료 · Pro 체험은 AI를 처음 연결할 때 시작됩니다"
     return "무료 (체험 종료)"
 
 
 def dashboard_text(data_file=None):
     """대시보드에 그대로 붙이는 라이선스 안내 한 줄.
 
-    구매 동선은 스토어 링크가 아직 없으므로 안내 문구까지만 둔다.
-    메모 본체 기능은 버전에 관계없이 전부 무료라는 점도 함께 밝힌다.
+    Pro 가격과 스토어 구매처를 함께 밝히고, 체험 전에는 언제 시작되는지
+    알려 준다. 메모 본체 기능은 버전에 관계없이 전부 무료라는 점도 함께
+    밝힌다.
     """
     st = get_status(data_file)
     if st["state"] == "pro":
@@ -279,8 +304,10 @@ def dashboard_text(data_file=None):
     if st["state"] == "trial":
         return (f"AI 연결 라이선스: Pro 체험 중 · {st['trial_days_left']}일 남음"
                 " · 체험이 끝나도 메모 기능과 AI 읽기는 계속 무료입니다")
-    return ("AI 연결 라이선스: 무료 · AI 쓰기와 복수 연결은 Pro 기능입니다"
-            " (Pro 구매는 Microsoft 스토어 출시 후 안내합니다)")
+    notice = "AI 연결 라이선스: 무료 · AI 쓰기와 복수 연결은 Pro 기능입니다"
+    if not _has_trial_record(_data_dir(data_file)):
+        notice += " · Pro 체험은 AI를 처음 연결할 때 시작됩니다"
+    return notice + " · " + PRO_PURCHASE_GUIDE
 
 
 # ---------- 복수 연결 레지스트리 ----------
@@ -352,15 +379,16 @@ def check_access(data_file, ai_name, write=False, today=None, now=None,
       두 번째 이후 AI는 읽기를 포함해 전부 막는다 (복수 연결 게이트).
     - 판정 중 예외가 나면 막지 않고 로그를 남긴다 (fail-open).
 
-    probe=True는 온보딩 연결 테스트 전용 점검 모드다. 연결 레지스트리에
-    이름을 남기지 않고(테스트가 실제 AI를 두 번째 연결로 밀어내면 안
-    되므로), 복수 연결 순위도 매기지 않는다: pro·trial이면 전부 허용,
-    free이면 읽기만 허용하고 쓰기는 pro_required로 막는다. 테스트는
-    읽기만 수행하므로 이 판정으로 충분하다.
+    probe=True는 온보딩 연결 테스트와 CLI 읽기의 점검 모드다. 연결
+    레지스트리에 이름을 남기지 않고(테스트나 읽기가 실제 AI를 두 번째
+    연결로 밀어내면 안 되므로), 복수 연결 순위도 매기지 않는다:
+    pro·trial이면 전부 허용, free이면 읽기만 허용하고 쓰기는
+    pro_required로 막는다. 테스트는 읽기만 수행하므로 이 판정으로 충분하다.
+    체험 기록은 probe=False(첫 실제 AI 연결)에서만 시작한다.
     """
     try:
         data_dir = _data_dir(data_file)
-        st = get_status(data_file, today=today)
+        st = get_status(data_file, today=today, start_trial=not probe)
         if probe:
             if st["state"] in ("pro", "trial"):
                 return {"allowed": True, "reason": "ok", "message": "",
